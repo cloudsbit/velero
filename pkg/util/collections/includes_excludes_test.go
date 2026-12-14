@@ -165,13 +165,13 @@ func TestValidateIncludesExcludes(t *testing.T) {
 		{
 			name:     "malformed glob pattern in includes is not allowed",
 			includes: []string{"pods", "foo["},
-			want:     []error{errors.New(`invalid glob pattern "foo[" in includes list: unexpected end of input`)},
+			want:     []error{errors.New(`invalid glob pattern "foo[" in includes list: glob: syntax error at 4: unexpected end of input`)},
 		},
 		{
 			name:     "malformed glob pattern in excludes is not allowed",
 			includes: []string{"pods"},
 			excludes: []string{"[bar"},
-			want:     []error{errors.New(`invalid glob pattern "[bar" in excludes list: unexpected end of input`)},
+			want:     []error{errors.New(`invalid glob pattern "[bar" in excludes list: glob: syntax error at 4: unexpected end of input`)},
 		},
 	}
 
@@ -427,8 +427,8 @@ func TestValidateScopedIncludesExcludes(t *testing.T) {
 			includes: []string{"pods", "foo["},
 			excludes: []string{"[]"},
 			wantErr: []error{
-				errors.New(`invalid glob pattern "foo[" in includes list: unexpected end of input`),
-				errors.New(`invalid glob pattern "[]" in excludes list: could not parse range`),
+				errors.New(`invalid glob pattern "foo[" in includes list: glob: syntax error at 4: unexpected end of input`),
+				errors.New(`invalid glob pattern "[]" in excludes list: glob: syntax error at 2: could not parse range`),
 			},
 		},
 	}
@@ -1452,4 +1452,66 @@ func setupDiscoveryClientWithResources(APIResources []*test.APIResource) *test.F
 	discoveryHelper := test.NewFakeDiscoveryHelper(false, resourcesMap)
 	discoveryHelper.ResourceList = resourceList
 	return discoveryHelper
+}
+
+func TestNamespaceIncludesExcludesIncludeEverythingWithExcludedByLabel(t *testing.T) {
+	tests := []struct {
+		name            string
+		includes        []string
+		excludes        []string
+		excludedByLabel []string
+		want            bool
+	}{
+		{
+			name: "no includes or excludes",
+			want: true,
+		},
+		{
+			name:     "user excludes without labeled namespaces",
+			excludes: []string{"ns-1"},
+			want:     false,
+		},
+		{
+			name:            "only labeled namespaces excluded, empty includes",
+			excludes:        []string{"velero"},
+			excludedByLabel: []string{"velero"},
+			want:            true,
+		},
+		{
+			name:            "only labeled namespaces excluded, wildcard includes",
+			includes:        []string{"*"},
+			excludes:        []string{"velero", "other-velero"},
+			excludedByLabel: []string{"velero", "other-velero"},
+			want:            true,
+		},
+		{
+			name:            "labeled and user excludes",
+			excludes:        []string{"velero", "ns-1"},
+			excludedByLabel: []string{"velero"},
+			want:            false,
+		},
+		{
+			name:            "labeled namespace excluded but specific namespaces included",
+			includes:        []string{"ns-1"},
+			excludes:        []string{"velero"},
+			excludedByLabel: []string{"velero"},
+			want:            false,
+		},
+		{
+			name:            "glob exclude is not a labeled namespace",
+			excludes:        []string{"vel*"},
+			excludedByLabel: []string{"velero"},
+			want:            false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			nie := NewNamespaceIncludesExcludes().
+				ExcludedByLabel(tc.excludedByLabel...).
+				Includes(tc.includes...).
+				Excludes(tc.excludes...)
+			assert.Equal(t, tc.want, nie.IncludeEverything())
+		})
+	}
 }

@@ -49,6 +49,7 @@ import (
 	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
 	"github.com/velero-io/velero/pkg/builder"
 	cliinstall "github.com/velero-io/velero/pkg/cmd/cli/install"
+	"github.com/velero-io/velero/pkg/cmd/util/cacert"
 	"github.com/velero-io/velero/pkg/cmd/util/flag"
 	veleroexec "github.com/velero-io/velero/pkg/util/exec"
 	"github.com/velero-io/velero/test"
@@ -257,6 +258,17 @@ func getProviderVeleroInstallOptions(veleroCfg *VeleroConfig,
 	io.Prefix = veleroCfg.BSLPrefix
 	io.BackupStorageConfig = flag.NewMap()
 	io.BackupStorageConfig.Set(veleroCfg.BSLConfig)
+
+	// CACertFile is the CA bundle used to verify TLS connections to the object
+	// store. It is passed through to `velero install --cacert`, which stores it
+	// in the BSL's spec.objectStorage.caCert.
+	if veleroCfg.CACertFile != "" {
+		realPath, err := filepath.Abs(veleroCfg.CACertFile)
+		if err != nil {
+			return nil, err
+		}
+		io.CACertFile = realPath
+	}
 
 	io.VolumeSnapshotConfig = flag.NewMap()
 	io.VolumeSnapshotConfig.Set(veleroCfg.VSLConfig)
@@ -635,6 +647,7 @@ func RunDebug(ctx context.Context, veleroCLI, veleroNamespace, backup, restore s
 }
 
 func VeleroCreateBackupLocation(ctx context.Context,
+	client kbclient.Client,
 	veleroCLI,
 	veleroNamespace,
 	name,
@@ -645,6 +658,83 @@ func VeleroCreateBackupLocation(ctx context.Context,
 	secretName,
 	secretKey string,
 ) error {
+	// An additional location pointing at the same object store as the default
+	// one needs the same CA bundle. `velero install --cacert` already stored it
+	// in the default BSL, so take it from there instead of asking for the path
+	// a second time.
+	defaultBSL := &velerov1api.BackupStorageLocation{}
+	if err := client.Get(ctx, kbclient.ObjectKey{Namespace: veleroNamespace, Name: common.DefaultBSLName}, defaultBSL); err != nil {
+		return err
+	}
+	caCert, err := cacert.GetCACertFromBSL(ctx, client, defaultBSL)
+	if err != nil {
+		return err
+	}
+
+	var caCertFile string
+	cleanup := func() {}
+	if caCert != "" {
+		caCertFile, cleanup, err = writeTempCACert([]byte(caCert))
+		if err != nil {
+			return err
+		}
+	}
+	defer cleanup()
+
+	args := createBackupLocationArgs(
+		veleroNamespace,
+		name,
+		objectStoreProvider,
+		bucket,
+		prefix,
+		config,
+		secretName,
+		secretKey,
+		caCertFile,
+	)
+
+	if err := VeleroCmdExec(ctx, veleroCLI, args); err != nil {
+		return err
+	}
+
+	return CheckBSL(ctx, veleroNamespace, name)
+}
+
+// writeTempCACert writes a CA bundle to a temporary file so it can be handed to
+// a Velero CLI flag that takes a path. The second return value removes the
+// file; it is always safe to call.
+func writeTempCACert(data []byte) (string, func(), error) {
+	noop := func() {}
+
+	f, err := os.CreateTemp("", "bsl-ca-cert-*.crt")
+	if err != nil {
+		return "", noop, errors.Wrap(err, "failed to create a temporary file for the BSL CA bundle")
+	}
+	defer f.Close()
+
+	if _, err := f.Write(data); err != nil {
+		os.Remove(f.Name())
+		return "", noop, errors.Wrap(err, "failed to write the BSL CA bundle to a temporary file")
+	}
+
+	return f.Name(), func() { os.Remove(f.Name()) }, nil
+}
+
+// createBackupLocationArgs builds the argument list for
+// `velero backup-location create`. It is separated from
+// VeleroCreateBackupLocation so that the argument construction can be verified
+// without invoking the Velero CLI.
+func createBackupLocationArgs(
+	veleroNamespace,
+	name,
+	objectStoreProvider,
+	bucket,
+	prefix,
+	config,
+	secretName,
+	secretKey,
+	caCertFile string,
+) []string {
 	args := []string{
 		"--namespace", veleroNamespace,
 		"create", "backup-location", name,
@@ -660,15 +750,15 @@ func VeleroCreateBackupLocation(ctx context.Context,
 		args = append(args, "--config", config)
 	}
 
+	if caCertFile != "" {
+		args = append(args, "--cacert", caCertFile)
+	}
+
 	if secretName != "" && secretKey != "" {
 		args = append(args, "--credential", fmt.Sprintf("%s=%s", secretName, secretKey))
 	}
 
-	if err := VeleroCmdExec(ctx, veleroCLI, args); err != nil {
-		return err
-	}
-
-	return CheckBSL(ctx, veleroNamespace, name)
+	return args
 }
 
 func VeleroVersion(ctx context.Context, veleroCLI, veleroNamespace string) error {
@@ -986,7 +1076,11 @@ func DeleteBackup(ctx context.Context, backupName string, velerocfg *VeleroConfi
 
 	args = []string{"--namespace", velerocfg.VeleroNamespace, "backup", "get", backupName}
 
-	err = wait.PollUntilContextTimeout(context.Background(), 5*time.Second, time.Minute, true,
+	// Wait for the backup to actually go. The budget has to cover the snapshot
+	// deletion behind it, which is the slow part; the deletion cases currently
+	// run in 12 to 13 minutes against a 30 minute job timeout, so five minutes
+	// here still leaves room.
+	err = wait.PollUntilContextTimeout(context.Background(), 5*time.Second, 5*time.Minute, true,
 		func(context.Context) (bool, error) {
 			cmd = exec.CommandContext(ctx, veleroCLI, args...)
 			fmt.Printf("Try to get backup with cmd: %s \n", cmd.String())
@@ -999,34 +1093,54 @@ func DeleteBackup(ctx context.Context, backupName string, velerocfg *VeleroConfi
 				return false, errors.Wrapf(err, "Fail to perform get backup, stdout=%s, stderr=%s", stdout, stderr)
 			}
 
-			var status string
-			var drList []string
-			drList, err = KubectlGetAllDeleteBackupRequest(context.Background(), backupName, velerocfg.VeleroNamespace)
+			drList, err := KubectlGetAllDeleteBackupRequest(context.Background(), backupName, velerocfg.VeleroNamespace)
+			if err != nil {
+				return false, errors.Wrapf(err, "fail to list DeleteBackupRequests for backup %s", backupName)
+			}
 			if len(drList) > 1 {
 				return false, errors.New(fmt.Sprintf("Count of DeleteBackupRequest %d is not expected", len(drList)))
 			}
 
 			// Record DeleteBackupRequest status for debugging
 			for _, dr := range drList {
-				status, err = KubectlGetDeleteBackupRequestStatus(context.Background(), dr, velerocfg.VeleroNamespace)
+				status, err := KubectlGetDeleteBackupRequestStatus(context.Background(), dr, velerocfg.VeleroNamespace)
+				if err != nil {
+					fmt.Printf("Failed to read DeleteBackupRequest %s status: %v\n", dr, err)
+					continue
+				}
 				fmt.Printf("DeleteBackupRequest status: %s\n", status)
 			}
 
-			return true, nil
+			// Getting the backup succeeded, so it is still there. Keep waiting
+			// rather than reporting success: with immediate=true the first tick
+			// runs straight after the delete command, when the backup has almost
+			// always not gone yet.
+			return false, nil
 		})
+	if err != nil {
+		return errors.Wrapf(err, "backup %s was still present after the delete request", backupName)
+	}
 
-	// Waiting for completion of handling deleteBackupRequest CR
+	// Waiting for completion of handling deleteBackupRequest CR.
+	//
+	// This also gives the provider time to remove the snapshots: callers check
+	// those immediately afterwards with a one-shot assertion that has no wait of
+	// its own, so replacing this with a poll on the DeleteBackupRequest count
+	// alone makes the snapshot check run too early. Removing it needs
+	// checkSnapshotsOnKind to poll first.
 	time.Sleep(1 * time.Minute)
 
 	// Verify deleteBackupRequest are all gone because they are handled successfully
-	var drList []string
-	drList, err = KubectlGetAllDeleteBackupRequest(context.Background(), backupName, velerocfg.VeleroNamespace)
+	drList, err := KubectlGetAllDeleteBackupRequest(context.Background(), backupName, velerocfg.VeleroNamespace)
+	if err != nil {
+		return errors.Wrapf(err, "fail to list DeleteBackupRequests for backup %s", backupName)
+	}
 	if len(drList) > 1 {
 		// Log deleteBackupRequest details for debug
 		for _, dr := range drList {
-			details, err := KubectlGetDeleteBackupRequestDetails(context.Background(), dr, velerocfg.VeleroNamespace)
-			if err != nil {
-				return errors.Wrapf(err, "fail to get DeleteBackupRequest %s details", dr)
+			details, detailsErr := KubectlGetDeleteBackupRequestDetails(context.Background(), dr, velerocfg.VeleroNamespace)
+			if detailsErr != nil {
+				return errors.Wrapf(detailsErr, "fail to get DeleteBackupRequest %s details", dr)
 			}
 			fmt.Printf("Failed DeleteBackupRequest details: %s", details)
 		}
@@ -1568,30 +1682,6 @@ func DeletePVs(ctx context.Context, client TestClient, pvList []string) error {
 		}
 	}
 	return nil
-}
-
-func CleanAllRetainedPV(ctx context.Context, client TestClient) {
-	pvNameList, err := GetAllPVNames(ctx, client)
-	if err != nil {
-		fmt.Println("fail to list PV")
-	}
-	for _, pv := range pvNameList {
-		args := []string{"patch", "pv", pv, "-p", "{\"spec\":{\"persistentVolumeReclaimPolicy\":\"Delete\"}}"}
-		fmt.Println(args)
-		cmd := exec.CommandContext(ctx, "kubectl", args...)
-		stdout, errMsg, err := veleroexec.RunCommand(cmd)
-		if err != nil {
-			fmt.Printf("fail to patch PV %s reclaim policy to delete: stdout: %s, stderr: %s", pv, stdout, errMsg)
-		}
-
-		args = []string{"delete", "pv", pv, "--timeout=60s"}
-		fmt.Println(args)
-		cmd = exec.CommandContext(ctx, "kubectl", args...)
-		stdout, errMsg, err = veleroexec.RunCommand(cmd)
-		if err != nil {
-			fmt.Printf("fail to delete PV %s reclaim policy to delete: stdout: %s, stderr: %s", pv, stdout, errMsg)
-		}
-	}
 }
 
 func KubectlGetBackupRepository(ctx context.Context, uploaderType, veleroNamespace string) ([]string, error) {
